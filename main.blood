@@ -1,0 +1,615 @@
+// Blood Memory — a read-only Hook state inspector written in
+// Blood, of the blood-grimoire house. One of the Ledger writing's
+// casts of Batch D: the read family, on the Xahau testnet.
+//
+// The law of this spell, stated in its own house: Memory reads
+// one Hook state entry from a public node and returns its key
+// and value in a normalized shape with provenance. The read is
+// the ledger_entry hook-state form the court's Hookcraft lane
+// proved live (cookbook chapter "pulse", log 0008): the request
+// names the account, the namespace id, and the key right-aligned
+// in a 32-byte field; the node returns the HookState object; the
+// field HookStateData holds the value bytes. This spell
+// generalizes exactly that one proven read shape and no other:
+// one entry per run, named by account, namespace, and key. The
+// spell never signs. The spell never submits. ledger_entry
+// changes nothing on any ledger.
+//
+// Usage: blood_memory <policy-file> <account> <namespace-id> <key> [node-url]
+//   The namespace id and the key are each exactly 64 hexadecimal
+//   characters (a 32-byte field; a short key name stands
+//   right-aligned in it, as the Pulse reader proved). The node
+//   defaults to http://xahau-test.net:51234/ — the Xahau testnet
+//   node in a plain-HTTP form. From this court's machine the
+//   node's plain-HTTP port does not answer and its HTTPS port is
+//   closed to this spell by the house rule below, so the Blood
+//   binary's live tier in this chapter is the court's Mock; the
+//   live node reads stand in the Python cross-check, which reads
+//   the same entries over HTTPS and agrees key for key. The
+//   chapter states the tier in the open, as the house requires.
+//
+// Verdicts:
+//   MEMORY account=<a> namespace=<ns> key=<k> data=<hex>
+//        previous_txn=<hash> previous_ledger=<n>
+//   MEMORY account=<a> namespace=<ns> key=<k> state=absent
+//        (the node answered entryNotFound: no such entry)
+//   WITNESS node=<u> ledger_index=<n> retrieved_unix=<t>
+//        validated=<b>
+//   DENY rule=<rule> url=<u>          (the Gate verdict, verbatim)
+//                                     exit 1
+//   MEMORY_ERROR error=<node error | bad_response |
+//        transport> ...               exit 1
+//   MEMORY_ERROR account_shape account=<a>   exit 2
+//   MEMORY_ERROR field_shape field=<namespace|key>   exit 2
+//   POLICY_ERROR ... (as Blood Gate)  exit 2
+//   MEMORY_ERROR usage                exit 2
+//
+// The response cap is 1,048,576 bytes, the house ceiling,
+// declared here and in spell.yaml. One request per run.
+//
+// The account meets the Census shape check before the wire:
+// length, a leading 'r', the XRPL base58 alphabet. Shape only,
+// no checksum, stated in the open as Census stated it. The
+// namespace and key meet a 64-hex shape check before the wire.
+//
+// Capabilities: pkg/http's declared set (Clock, Fs, Net, Process,
+// Random, Scheduler) plus this spell's own Fs read of the policy
+// file, the Clock for the witness line, and Stdio. Plain HTTP
+// only: pkg/tls is unaudited, and this spell speaks no https.
+
+namespace blood_memory
+
+priv fn is_alpha(b: u8) -> bool {
+    (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+}
+
+priv fn is_digit(b: u8) -> bool {
+    b >= 48 && b <= 57
+}
+
+priv fn is_scheme_char(b: u8) -> bool {
+    is_alpha(b) || is_digit(b) || b == 43 || b == 45 || b == 46
+}
+
+priv fn is_host_char(b: u8) -> bool {
+    is_alpha(b) || is_digit(b) || b == 45 || b == 46
+}
+
+priv fn is_hex(b: u8) -> bool {
+    is_digit(b) || (b >= 65 && b <= 70) || (b >= 97 && b <= 102)
+}
+
+priv fn is_bracket_char(b: u8) -> bool {
+    is_hex(b) || b == 58 || b == 46
+}
+
+priv fn lower(s: str) -> str {
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        out.push(if b >= 65 && b <= 90 { b + 32 } else { b })
+        i = i + 1
+    }
+    std.bytes.to_str(out.view_of()) ?? ""
+}
+
+priv fn find_or_end(s: str, needle: str) -> u64 {
+    s.find(needle) ?? s.len()
+}
+
+priv fn percent_ok(s: str) -> bool {
+    let i: u64 = 0
+    while i < s.len() {
+        if s.byte(i) == 37 {
+            if i + 2 >= s.len() { return false }
+            if !is_hex(s.byte(i + 1)) || !is_hex(s.byte(i + 2)) { return false }
+            i = i + 3
+        } else {
+            i = i + 1
+        }
+    }
+    true
+}
+
+priv fn labels_ok(host: str) -> bool {
+    if host.len() == 0 { return false }
+    let first = host.byte(0)
+    if first == 46 || first == 45 { return false }
+    if host.byte(host.len() - 1) == 46 { return false }
+    let label_start = true
+    let i: u64 = 0
+    while i < host.len() {
+        let b = host.byte(i)
+        if b == 46 {
+            if label_start { return false }
+            label_start = true
+        } else {
+            if label_start && b == 45 { return false }
+            label_start = false
+        }
+        i = i + 1
+    }
+    true
+}
+
+struct Parsed {
+    ok: bool,
+    reason: str,
+    scheme: str,
+    host: str,
+    bracketed: bool,
+    port: u64,
+    has_port: bool,
+}
+
+priv fn bad(reason: str) -> Parsed {
+    Parsed { ok: false, reason: reason.clone(), scheme: "", host: "", bracketed: false, port: 0, has_port: false }
+}
+
+// The Blood Vessel parse, returning fields instead of a verdict line. The
+// rules and their order are identical to blood-vessel v1.
+pub fn parse(url: str) -> Parsed {
+    let i: u64 = 0
+    while i < url.len() {
+        let b = url.byte(i)
+        if b < 33 || b == 127 { return bad("control_char") }
+        i = i + 1
+    }
+    let hash = find_or_end(url, "#")
+    let frag = if hash < url.len() { url[hash + 1..url.len()] } else { "" }
+    let rest = url[0..hash]
+    let colon = find_or_end(rest, ":")
+    if colon >= rest.len() { return bad("missing_scheme") }
+    let scheme_raw = rest[0..colon]
+    if scheme_raw.len() == 0 || !is_alpha(scheme_raw.byte(0)) { return bad("bad_scheme") }
+    let si: u64 = 1
+    while si < scheme_raw.len() {
+        if !is_scheme_char(scheme_raw.byte(si)) { return bad("bad_scheme") }
+        si = si + 1
+    }
+    if colon + 3 > rest.len() || rest[colon + 1..colon + 3] != "//" { return bad("missing_slashes") }
+    let after = rest[colon + 3..rest.len()]
+    let slash = find_or_end(after, "/")
+    let qmark = find_or_end(after, "?")
+    let auth_end = if slash < qmark { slash } else { qmark }
+    let authority = after[0..auth_end]
+    let tail = after[auth_end..after.len()]
+    if find_or_end(authority, "@") < authority.len() { return bad("credentials_in_url") }
+    let bracketed = authority.len() > 0 && authority.byte(0) == 91
+    let host = ""
+    let port_str = ""
+    let has_port = false
+    if bracketed {
+        let close = find_or_end(authority, "]")
+        if close >= authority.len() { return bad("bad_host_char") }
+        host = authority[1..close].clone()
+        let behind = authority[close + 1..authority.len()]
+        if behind.len() > 0 {
+            if behind.byte(0) != 58 { return bad("bad_host_char") }
+            has_port = true
+            port_str = behind[1..behind.len()].clone()
+        }
+    } else {
+        let c = find_or_end(authority, ":")
+        if c < authority.len() {
+            has_port = true
+            host = authority[0..c].clone()
+            port_str = authority[c + 1..authority.len()].clone()
+        } else {
+            host = authority.clone()
+        }
+    }
+    if host.len() == 0 { return bad("empty_host") }
+    if bracketed {
+        let hi: u64 = 0
+        while hi < host.len() {
+            if !is_bracket_char(host.byte(hi)) { return bad("bad_host_char") }
+            hi = hi + 1
+        }
+    } else {
+        let hi: u64 = 0
+        while hi < host.len() {
+            if !is_host_char(host.byte(hi)) { return bad("bad_host_char") }
+            hi = hi + 1
+        }
+        if !labels_ok(host) { return bad("bad_host_char") }
+    }
+    let port: u64 = 0
+    if has_port {
+        if port_str.len() == 0 { return bad("bad_port") }
+        let pi: u64 = 0
+        while pi < port_str.len() {
+            if !is_digit(port_str.byte(pi)) { return bad("bad_port") }
+            pi = pi + 1
+        }
+        let pj: u64 = 0
+        while pj < port_str.len() {
+            if port <= 65535 { port = port * 10 + (port_str.byte(pj) - 48).to_u64() }
+            pj = pj + 1
+        }
+        if port == 0 || port > 65535 { return bad("port_out_of_range") }
+    }
+    let path = ""
+    let query = ""
+    if tail.len() > 0 && tail.byte(0) == 47 {
+        let q = find_or_end(tail, "?")
+        path = tail[0..q].clone()
+        if q < tail.len() { query = tail[q + 1..tail.len()].clone() }
+    } else if tail.len() > 0 && tail.byte(0) == 63 {
+        query = tail[1..tail.len()].clone()
+    }
+    if !percent_ok(path) || !percent_ok(query) || !percent_ok(frag) { return bad("bad_percent") }
+    Parsed {
+        ok: true, reason: "", scheme: lower(scheme_raw), host: lower(host),
+        bracketed: bracketed, port: port, has_port: has_port,
+    }
+}
+
+struct Policy {
+    schemes: Vec<str>,
+    hosts: Vec<str>,
+    ports: Vec<u64>,
+    allow_http: bool,
+    allow_private: bool,
+    error_line: u64,
+}
+
+pub fn parse_policy(text: str) -> Policy {
+    let pol = Policy {
+        schemes: [], hosts: [], ports: [],
+        allow_http: false, allow_private: false, error_line: 0,
+    }
+    let lines = text.lines()
+    let i: u64 = 0
+    while i < lines.len() {
+        let line = lines[i].trim()
+        if line.len() > 0 && line.byte(0) != 35 {
+            let sp = find_or_end(line, " ")
+            if sp >= line.len() {
+                pol.error_line = i + 1
+                return pol
+            }
+            let directive = line[0..sp]
+            let value = line[sp + 1..line.len()].trim()
+            if directive == "scheme" {
+                if value.len() == 0 { pol.error_line = i + 1; return pol }
+                pol.schemes.push(lower(value))
+            } else if directive == "host" {
+                if value.len() == 0 { pol.error_line = i + 1; return pol }
+                pol.hosts.push(lower(value))
+            } else if directive == "port" {
+                if value.len() == 0 { pol.error_line = i + 1; return pol }
+                let digits = true
+                let di: u64 = 0
+                while di < value.len() {
+                    if !is_digit(value.byte(di)) { digits = false }
+                    di = di + 1
+                }
+                if !digits { pol.error_line = i + 1; return pol }
+                pol.ports.push(std.num.parse_u64(value) ?? 0)
+            } else if directive == "allow_http" || directive == "allow_private" {
+                if value != "true" && value != "false" {
+                    pol.error_line = i + 1
+                    return pol
+                }
+                if directive == "allow_http" {
+                    pol.allow_http = value == "true"
+                } else {
+                    pol.allow_private = value == "true"
+                }
+            } else {
+                pol.error_line = i + 1
+                return pol
+            }
+        }
+        i = i + 1
+    }
+    if pol.schemes.len() == 0 { pol.schemes.push("https") }
+    pol
+}
+
+// Four dot-separated decimal octets, each 0..255: (is_ip, a, b, c, d).
+priv fn ipv4(host: str) -> (bool, u64, u64, u64, u64) {
+    let parts: Vec<u64> = []
+    let cur: u64 = 0
+    let digits: u64 = 0
+    let i: u64 = 0
+    while i <= host.len() {
+        if i == host.len() || host.byte(i) == 46 {
+            if digits == 0 || digits > 3 || cur > 255 { return (false, 0, 0, 0, 0) }
+            parts.push(cur)
+            cur = 0
+            digits = 0
+        } else {
+            let b = host.byte(i)
+            if !is_digit(b) { return (false, 0, 0, 0, 0) }
+            cur = cur * 10 + (b - 48).to_u64()
+            digits = digits + 1
+        }
+        i = i + 1
+    }
+    if parts.len() != 4 { return (false, 0, 0, 0, 0) }
+    (true, parts[0], parts[1], parts[2], parts[3])
+}
+
+priv fn is_private_host(p: Parsed) -> bool {
+    if p.bracketed {
+        let h = p.host
+        if h == "::1" || h == "::" { return true }
+        if h.starts_with("fe8") || h.starts_with("fe9") || h.starts_with("fea") || h.starts_with("feb") { return true }
+        if h.starts_with("fc") || h.starts_with("fd") { return true }
+        return false
+    }
+    if p.host == "localhost" { return true }
+    let (is_ip, a, b, _c, _d) = ipv4(p.host)
+    if !is_ip { return false }
+    if a == 0 || a == 10 || a == 127 { return true }
+    if a == 172 && b >= 16 && b <= 31 { return true }
+    if a == 192 && b == 168 { return true }
+    if a == 169 && b == 254 { return true }
+    if a == 100 && b >= 64 && b <= 127 { return true }
+    false
+}
+
+priv fn host_matches(pat: str, host: str) -> bool {
+    if pat == "*" { return true }
+    if pat == host { return true }
+    if pat.starts_with("*.") {
+        let suffix = pat[1..pat.len()]
+        return host.len() > suffix.len() && host.ends_with(suffix)
+    }
+    false
+}
+
+pub fn judge(pol: Policy, url: str) -> str {
+    let p = parse(url)
+    if !p.ok {
+        return "DENY rule=invalid_url reason=${p.reason} url=$url"
+    }
+    if p.scheme == "http" && !pol.allow_http {
+        return "DENY rule=cleartext_http url=$url"
+    }
+    let scheme_ok = false
+    let si: u64 = 0
+    while si < pol.schemes.len() {
+        if pol.schemes[si] == p.scheme { scheme_ok = true }
+        si = si + 1
+    }
+    if !scheme_ok {
+        return "DENY rule=scheme_not_allowed url=$url"
+    }
+    if is_private_host(p) && !pol.allow_private {
+        return "DENY rule=private_address url=$url"
+    }
+    if pol.ports.len() > 0 {
+        let effective = if p.has_port {
+            p.port
+        } else if p.scheme == "http" {
+            80
+        } else if p.scheme == "https" {
+            443
+        } else {
+            0
+        }
+        let port_ok = false
+        let pi: u64 = 0
+        while pi < pol.ports.len() {
+            if pol.ports[pi] == effective { port_ok = true }
+            pi = pi + 1
+        }
+        if !port_ok {
+            return "DENY rule=port_not_allowed url=$url"
+        }
+    }
+    let hi: u64 = 0
+    while hi < pol.hosts.len() {
+        if host_matches(pol.hosts[hi], p.host) {
+            return "ALLOW url=$url"
+        }
+        hi = hi + 1
+    }
+    "DENY rule=host_not_allowed url=$url"
+}
+
+priv fn in_alphabet(b: u8) -> bool {
+    let alphabet = "rpshnaf39wBUDNEGHJKLM4PQRST7VWXYZ2bcdeCg65jkm8oFqi1tuvAxyz"
+    let i: u64 = 0
+    while i < alphabet.len() {
+        if alphabet.byte(i) == b { return true }
+        i = i + 1
+    }
+    false
+}
+
+// Shape only: length, the leading 'r', and the alphabet. Not a checksum.
+pub fn account_shape_ok(account: str) -> bool {
+    if account.len() < 25 || account.len() > 35 { return false }
+    if account.byte(0) != 114 { return false }
+    let i: u64 = 0
+    while i < account.len() {
+        if !in_alphabet(account.byte(i)) { return false }
+        i = i + 1
+    }
+    true
+}
+
+
+@derive(std.Json)
+struct HookStateNode {
+    Flags: u64,
+    HookStateData: str,
+    HookStateKey: str,
+    LedgerEntryType: str,
+    PreviousTxnID: str,
+    PreviousTxnLgrSeq: u64,
+}
+
+@derive(std.Json)
+struct MemoryResult {
+    error: Option<str>,
+    index: Option<str>,
+    ledger_index: Option<u64>,
+    node: Option<HookStateNode>,
+    status: Option<str>,
+    validated: Option<bool>,
+}
+
+@derive(std.Json)
+struct MemoryResponse {
+    result: MemoryResult,
+}
+
+pub fn decode_response(text: str) -> MemoryResponse fails { std.json.Bad } {
+    std.json.decode<MemoryResponse>(text.trim())?
+}
+
+// A 32-byte field spelled in hex: exactly 64 hex characters.
+pub fn hex64_ok(s: str) -> bool {
+    if s.len() != 64 { return false }
+    let i: u64 = 0
+    while i < s.len() {
+        if !is_hex(s.byte(i)) { return false }
+        i = i + 1
+    }
+    true
+}
+
+struct MemoryQuery {
+    account: str,
+    ns_id: str,
+    key: str,
+    node_url: str,
+}
+
+pub fn render(resp: MemoryResponse, q: MemoryQuery, retrieved_unix: i64) -> (str, u8) {
+    let account = q.account
+    let ns_id = q.ns_id
+    let key = q.key
+    let node_url = q.node_url
+    let r = resp.result
+    let idx = r.ledger_index ?? 0
+    let valid = r.validated ?? false
+    if r.error is Some(e) {
+        if e == "entryNotFound" {
+            return ("MEMORY account=$account namespace=$ns_id key=$key state=absent\nWITNESS node=$node_url ledger_index=$idx retrieved_unix=$retrieved_unix validated=$valid\n", 0)
+        }
+        return ("MEMORY_ERROR error=$e node=$node_url\n", 1)
+    }
+    match r.node {
+        None => ("MEMORY_ERROR error=bad_shape node=$node_url\n", 1),
+        Some(n) => {
+            if n.LedgerEntryType != "HookState" {
+                ("MEMORY_ERROR error=bad_shape node=$node_url\n", 1)
+            } else {
+                ("MEMORY account=$account namespace=$ns_id key=${n.HookStateKey} data=${n.HookStateData} previous_txn=${n.PreviousTxnID} previous_ledger=${n.PreviousTxnLgrSeq}\nWITNESS node=$node_url ledger_index=$idx retrieved_unix=$retrieved_unix validated=$valid\n", 0)
+            }
+        }
+    }
+}
+
+pub fn main() -> u8 fails { std.sys.IoError, std.Malformed } {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if args.len() < 4 {
+            std.sys.Stdio.write_out("MEMORY_ERROR usage\n")?
+            2
+        } else if !(try { std.sys.Fs.exists(args[0])? } catch { std.sys.IoError { .. } => false }) {
+            std.sys.Stdio.write_out("POLICY_ERROR file=${args[0]}\n")?
+            2
+        } else {
+            let text = std.sys.Fs.read_text(args[0])?
+            let pol = parse_policy(text)
+            if pol.error_line > 0 {
+                std.sys.Stdio.write_out("POLICY_ERROR line=${pol.error_line}\n")?
+                2
+            } else if !account_shape_ok(args[1]) {
+                std.sys.Stdio.write_out("MEMORY_ERROR account_shape account=${args[1]}\n")?
+                2
+            } else if !hex64_ok(args[2]) {
+                std.sys.Stdio.write_out("MEMORY_ERROR field_shape field=namespace\n")?
+                2
+            } else if !hex64_ok(args[3]) {
+                std.sys.Stdio.write_out("MEMORY_ERROR field_shape field=key\n")?
+                2
+            } else {
+                let node = if args.len() > 4 { args[4].clone() } else { "http://xahau-test.net:51234/" }
+                let verdict = judge(pol, node)
+                if verdict.starts_with("DENY") {
+                    std.sys.Stdio.write_out("${verdict}\n")?
+                    1
+                } else {
+                    let acct = args[1]
+                    let ns = args[2]
+                    let key = args[3]
+                    let body = "{\"method\":\"ledger_entry\",\"params\":[{\"hook_state\":{\"account\":\"$acct\",\"namespace_id\":\"$ns\",\"key\":\"$key\"},\"ledger_index\":\"validated\"}]}"
+                    let cfg = http.ClientFetchConfig { allow_http: pol.allow_http, allow_private_ips: pol.allow_private }
+                    provide { http.DnsLookup, http.ClientFetch(cfg) } {
+                        let now = std.sys.Clock.wall().ns / 1_000_000_000i64
+                        let fetched: (str, bool) = try {
+                            let reply = post(node, body)?
+                            (reply, true)
+                        } catch {
+                            http.ClientError.Request { .. } => ("", false),
+                            http.ClientError.Response { .. } => ("", false),
+                        }
+                        if !fetched.1 {
+                            std.sys.Stdio.write_out("MEMORY_ERROR error=transport node=$node\n")?
+                            1
+                        } else {
+                            let decoded: Option<MemoryResponse> = try {
+                                .Some(decode_response(fetched.0)?)
+                            } catch {
+                                std.json.Bad { .. } => .None,
+                            }
+                            match decoded {
+                                None => {
+                                    std.sys.Stdio.write_out("MEMORY_ERROR error=bad_response node=$node\n")?
+                                    1
+                                }
+                                Some(resp) => {
+                                    let (out, code) = render(resp, MemoryQuery { account: acct.clone(), ns_id: ns.clone(), key: key.clone(), node_url: node.clone() }, now)
+                                    std.sys.Stdio.write_out(out)?
+                                    code
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "the recorded Pulse PRICE entry decodes and renders" {
+    let text = "{\"result\":{\"index\":\"4A22C30703E3332EA4F94F971EC4C7AF77593E470FAFECB21A39AD6C7EA75F71\",\"ledger_hash\":\"59BA0F7688EE1B43FEE7F7C394559BAF138010C7DA94989DC1E592E378062E40\",\"ledger_index\":15247644,\"node\":{\"Flags\":0,\"HookStateData\":\"000000000027AC40\",\"HookStateKey\":\"0000000000000000000000000000000000000000000000000000005052494345\",\"LedgerEntryType\":\"HookState\",\"OwnerNode\":\"0\",\"PreviousTxnID\":\"6EC3E5826A94B0734BD7A4FFC7C08E6B329B6D23116D5F69F6FCF29B3B6FB541\",\"PreviousTxnLgrSeq\":15238164,\"index\":\"4A22C30703E3332EA4F94F971EC4C7AF77593E470FAFECB21A39AD6C7EA75F71\"},\"status\":\"success\",\"validated\":true}}"
+    let resp = decode_response(text)?
+    let (out, code) = render(resp, MemoryQuery { account: "rJDxdW4oex8KsgPbb3bBSd9XwYWGrCCAJR", ns_id: "DD3A53817945ECAFD78A2BA6EB90D4B3A71F57BEABBA0984C2E92A375C154451", key: "0000000000000000000000000000000000000000000000000000005052494345", node_url: "http://node/" }, 1766700000)
+    assert code == 0
+    assert out == "MEMORY account=rJDxdW4oex8KsgPbb3bBSd9XwYWGrCCAJR namespace=DD3A53817945ECAFD78A2BA6EB90D4B3A71F57BEABBA0984C2E92A375C154451 key=0000000000000000000000000000000000000000000000000000005052494345 data=000000000027AC40 previous_txn=6EC3E5826A94B0734BD7A4FFC7C08E6B329B6D23116D5F69F6FCF29B3B6FB541 previous_ledger=15238164\nWITNESS node=http://node/ ledger_index=15247644 retrieved_unix=1766700000 validated=true\n"
+}
+
+test "the 64-hex field check holds its bounds" {
+    assert hex64_ok("0000000000000000000000000000000000000000000000000000005052494345")
+    assert hex64_ok("DD3A53817945ECAFD78A2BA6EB90D4B3A71F57BEABBA0984C2E92A375C154451")
+    assert !hex64_ok("5052494345")
+    assert !hex64_ok("ZZ3A53817945ECAFD78A2BA6EB90D4B3A71F57BEABBA0984C2E92A375C154451")
+    assert !hex64_ok("")
+}
+
+test "an absent entry renders as absent, not as an error" {
+    let text = "{\"result\":{\"error\":\"entryNotFound\",\"ledger_index\":15247626,\"status\":\"error\",\"validated\":true}}"
+    let resp = decode_response(text)?
+    let (out, code) = render(resp, MemoryQuery { account: "rJDxdW4oex8KsgPbb3bBSd9XwYWGrCCAJR", ns_id: "DD3A53817945ECAFD78A2BA6EB90D4B3A71F57BEABBA0984C2E92A375C154451", key: "0000000000000000000000000000000000000000000000000000000000000000", node_url: "http://node/" }, 1766700000)
+    assert code == 0
+    assert out == "MEMORY account=rJDxdW4oex8KsgPbb3bBSd9XwYWGrCCAJR namespace=DD3A53817945ECAFD78A2BA6EB90D4B3A71F57BEABBA0984C2E92A375C154451 key=0000000000000000000000000000000000000000000000000000000000000000 state=absent\nWITNESS node=http://node/ ledger_index=15247626 retrieved_unix=1766700000 validated=true\n"
+}
+
+fn post(url: str, body_text: str) -> str needs { http.Client } fails { http.ClientError } {
+    let req = http.ClientRequest.post(url)
+        .with_json_body(body_text)
+        .with_timeout(http.ClientTimeout { total_ms: 20_000 })
+        .with_max_response_bytes(1048576)
+    let resp = http.Client.execute(req)?
+    std.text.from_utf8_lossy(resp.bytes())
+}

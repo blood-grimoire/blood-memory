@@ -1,0 +1,37 @@
+name: blood-memory
+version: 0.1.0
+status: cast
+purpose: Inspect one Hook state entry through the ledger_entry hook-state form proven live in Hookcraft (the Pulse read-back, cookbook chapter pulse / log 0008) and return its key and value in a normalized shape with provenance. Inputs are the account, the namespace id, and the key right-aligned in a 32-byte field, exactly as the proven form names them; one entry per run, no new surface.
+stance: open-local
+capabilities:
+  - pkg/http (declared by the package — Clock, Fs, Net, Process, Random, Scheduler)
+  - std.sys.Fs
+  - std.sys.Clock
+  - std.sys.Stdio
+declared_vs_enforced:
+  declared: pkg/http's wide capability set (Clock, Fs, Net, Process, Random, Scheduler), reported as declared, not hidden; plus this spell's own Fs read of the policy file and the Clock
+  enforced: the Gate judgement runs before the request is built and a DENY ends the run with no wire contact; the parsed policy becomes the ClientFetchConfig, so judge and client read the same document in the same run; the account meets the Census shape check and the namespace and key each meet a 64-hex shape check before the wire; the response limit is enforced by pkg/http at the wire; the spell's code expresses exactly one read method (ledger_entry with a hook_state specifier) and no transaction, signature, or submission path exists in it
+prohibited:
+  - signing
+  - transaction_submission
+  - https (pkg/tls is unaudited)
+  - retries
+deterministic: true
+inputs:
+  argv: the policy file path, the account, the namespace id (64 hex characters), the key (64 hex characters, a short key name right-aligned), then optionally the node URL (default http://xahau-test.net:51234/)
+outputs:
+  stdout: the spell's verdict lines as specified in the source header of main.blood and in SPELL.md (a MEMORY line with key, data, and last-write provenance, or state=absent; a WITNESS line; or the Gate DENY line verbatim; or MEMORY_ERROR / POLICY_ERROR)
+  exit_code: 0 on a rendered or absent entry, 1 on a denial or a node or transport error, 2 on a shape, policy, or usage error
+limits:
+  response_bytes: 1048576, enforced at the wire by pkg/http
+  timeout_ms: 20000
+  requests_per_run: 1
+verification:
+  unit_tests: { required: true, result: "pass, 3 of 3 (the recorded Pulse PRICE entry decodes and renders; the 64-hex field check holds its bounds; an absent entry renders as absent, not as an error)" }
+  negative_tests: { required: true, result: "pass, a denying policy earns DENY with no wire contact; three shape refusals (a short key, a non-hex namespace, a malformed account) each earn their named shape error before any judgement, and a tallying proxy in front of Mock counts zero of them reaching the server" }
+  property_tests: { required: true, result: "pass, the cross-check's Python render agrees with the Blood render on the recorded fixture, and its live read-backs agree key for key with the recorded captures" }
+  independent_implementation: { required: true, result: "pass, memory.py agrees on the lab fixture render, the denial, the shape battery, and the live Xahau testnet read-backs of the Pulse entries PRICE, LTIME, and UPDN, read over HTTPS by the cross-check (the node's plain-HTTP port does not answer from this machine and the spell speaks no https)" }
+  independent_review: { required: true, result: pending }
+communion:
+  speaks_to: [COM-03, COM-06, COM-07, COM-11]
+  gates_passed: none — the COM battery stands 0/12
